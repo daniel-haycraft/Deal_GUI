@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*_hubspot_ready.xlsx
+loan_matcher_error.log
+dist/
+build/
+*.spec
