@@ -43,6 +43,8 @@ PIPELINE_VALUE = "Sales Pipeline"
 STAGE_BROKER = "Closed Won - Broker"
 STAGE_NO_BROKER = "Closed Won - No Broker"
 ASSOCIATION_LABEL = "Primary Borrower"
+DEAL_NAME = "{loan_code} - {address}"
+PROGRAM_TYPE = "CF Advantage"
 OUTPUT_SUFFIX = "_hubspot_ready"
 
 SEARCH_URL = "https://api.hubapi.com/crm/v3/objects/deals/search"
@@ -53,6 +55,7 @@ SEARCH_PAUSE = 0.3        # seconds between search calls (search API is rate lim
 # everything that is not a letter or digit removed)
 LOAN_HEADERS = {"loannumber", "loanno", "loannum"}
 BROKER_HEADERS = {"broker"}
+ADDRESS_HEADERS = {"propertyaddress", "address"}
 SOURCE_HEADERS = {"sourcetypegeneral"}
 SOURCE_NEW_NAME = "Source 2.0"
 
@@ -266,6 +269,24 @@ def build_output(df, loan_col, found, log=print):
         out["Stage"] = [
             STAGE_NO_BROKER if is_blank(v) else STAGE_BROKER for v in df[broker_col]
         ]
+
+        # Deal Name + Program Type
+    address_col = find_column(df.columns, ADDRESS_HEADERS)
+    if address_col is None:
+        log('Heads up: no "Property Address" column found, Deal Name only has the loan number.')
+    deal_names = []
+    for i in range(len(df)):
+        loan = norm_loan(df[loan_col].iloc[i])
+        address = "" if address_col is None or is_blank(df[address_col].iloc[i]) \
+            else str(df[address_col].iloc[i]).strip()
+        if loan and address:
+            deal_names.append(DEAL_NAME.format(loan_code=loan, address=address))
+        elif loan:
+            deal_names.append(f"{loan}")
+        else:
+            deal_names.append("")
+    out["Deal Name"] = deal_names
+    out["Program Type"] = PROGRAM_TYPE
 
     # Copies at the end
     for new_name, aliases in COPY_COLUMNS.items():
