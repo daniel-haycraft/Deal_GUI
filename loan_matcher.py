@@ -61,11 +61,11 @@ SOURCE_NEW_NAME = "Source 2.0"
 
 # new column name -> acceptable source headers
 COPY_COLUMNS = {
-    "Contact Owner": {"originatedby"},
+    "Contact Owner": {"originatedby", "originatedbyname"},
     "First Name": {"borrowerfirstname"},
     "Last Name": {"borrowerlastname"},
-    "Phone Number": {"borrowerphonenumber", "borrowerphone"},
-    "Email": {"signeremailaddress", "signeremail"},
+    "Phone Number": {"borrowerphonenumber", "borrowerphone", "phonenumber"},
+    "Email": {"signeremailaddress", "signeremail", "borroweremail"},
 }
 
 # Folder the script (or packaged exe) lives in
@@ -145,7 +145,16 @@ def is_blank(value):
 
 
 def read_loan_sheet(path):
-    """Return (dataframe, sheet name, loan column) from the first sheet that has a loan number header."""
+    """Return (dataframe, sheet name, loan column). Handles .xlsx and .csv."""
+    if Path(path).suffix.lower() == ".csv":
+        try:
+            df = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            df = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="cp1252")
+        loan_col = find_column(df.columns, LOAN_HEADERS)
+        if loan_col is None:
+            raise ValueError('Could not find a "Loan #" or "Loan Number" column.')
+        return df, "csv", loan_col
     book = pd.ExcelFile(path)
     for sheet in book.sheet_names:
         df = book.parse(sheet)
@@ -311,8 +320,8 @@ def build_output(df, loan_col, found, log=print):
 
 def process_file(path, token, log=print):
     path = Path(path)
-    if path.suffix.lower() != ".xlsx":
-        raise ValueError("Only .xlsx files are supported.")
+    if path.suffix.lower() not in (".xlsx", ".csv"):
+        raise ValueError("Only .xlsx and .csv files are supported.")
 
     log(f"Reading {path.name}...")
     df, sheet, loan_col = read_loan_sheet(path)
@@ -322,16 +331,20 @@ def process_file(path, token, log=print):
     found = lookup_deals(token, loans, log)
     out, stats = build_output(df, loan_col, found, log)
 
-    out_path = path.with_name(f"{path.stem}{OUTPUT_SUFFIX}.xlsx")
+    is_csv = path.suffix.lower() == ".csv"
+    out_path = path.with_name(f"{path.stem}{OUTPUT_SUFFIX}{'.csv' if is_csv else '.xlsx'}")
     try:
-        with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
-            out.to_excel(writer, index=False, sheet_name="Sheet1")
-            # Show date columns as plain dates instead of date + 00:00:00
-            ws = writer.sheets["Sheet1"]
-            for idx, col in enumerate(out.columns, start=1):
-                if pd.api.types.is_datetime64_any_dtype(out[col]):
-                    for row in range(2, len(out) + 2):
-                        ws.cell(row=row, column=idx).number_format = "mm/dd/yyyy"
+        if is_csv:
+            out.to_csv(out_path, index=False, encoding="utf-8-sig")
+        else:
+            with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
+                out.to_excel(writer, index=False, sheet_name="Sheet1")
+                # Show date columns as plain dates instead of date + 00:00:00
+                ws = writer.sheets["Sheet1"]
+                for idx, col in enumerate(out.columns, start=1):
+                    if pd.api.types.is_datetime64_any_dtype(out[col]):
+                        for row in range(2, len(out) + 2):
+                            ws.cell(row=row, column=idx).number_format = "mm/dd/yyyy"
     except PermissionError:
         raise PermissionError(
             f"Could not save {out_path.name}. Close it in Excel and drop the file again."
@@ -373,7 +386,7 @@ def run_gui():
             self.drop_zone.pack(fill="x", padx=20, pady=(20, 10))
             self.drop_label = ctk.CTkLabel(
                 self.drop_zone,
-                text="Drop a loan .xlsx here\n\nor click to browse",
+                text="Drop a loan .xlsx or .csv file here\n\nor click to browse",
                 font=ctk.CTkFont(size=18, weight="bold"),
                 height=160,
             )
@@ -434,7 +447,7 @@ def run_gui():
             if self.busy:
                 return
             paths = filedialog.askopenfilenames(
-                title="Pick loan sheet(s)", filetypes=[("Excel files", "*.xlsx")]
+                title="Pick loan sheet(s)", filetypes=[("Loan sheets", "*.xlsx *.csv")]
             )
             if paths:
                 self.start(list(paths))
@@ -474,7 +487,7 @@ def run_gui():
 
         def finish(self):
             self.busy = False
-            self.drop_label.configure(text="Drop a loan .xlsx here\n\nor click to browse")
+            self.drop_label.configure(text="Drop a loan .xlsx or .csv file here\n\nor click to browse")
 
     try:
         App().mainloop()
