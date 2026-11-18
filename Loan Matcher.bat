@@ -1,5 +1,7 @@
 @echo off
 cd /d "%~dp0"
-rem First run: installs anything missing, then opens the app with no console window
-python -c "import customtkinter, tkinterdnd2, pandas, openpyxl, requests" 2>nul || python -m pip install customtkinter tkinterdnd2 pandas openpyxl requests
-start "" pythonw "loan_matcher.py"
+if not exist ".venv\Scripts\pythonw.exe" (
+    python -m venv .venv
+    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+)
+start "" ".venv\Scripts\pythonw.exe" "loan_matcher.py"
