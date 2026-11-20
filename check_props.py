@@ -15,7 +15,7 @@ if not token:
     raise SystemExit("No HUBSPOT_TOKEN found in .env")
 
 r = requests.get(
-    "https://api.hubapi.com/crm/properties/2026-09/contacts",,
+    "https://api.hubapi.com/crm/properties/2026-09/contacts",
     headers={"Authorization": f"Bearer {token}"},
     timeout=30,
 )
