@@ -50,7 +50,8 @@ CHUNK_SIZE = 100          # loan numbers per search request
 # Header aliases, compared after normalizing (lowercase, "#" -> "number",
 # everything that is not a letter or digit removed)
 LOAN_HEADERS = {"loannumber", "loanno", "loannum"}
-BROKER_HEADERS = {"broker"}
+BROKER_HEADERS = {"broker", "Broker"}
+NO_BROKER_VALUES = {"no", "n", "none", "n/a", "na", "false", "0", "-", "NULL", "null"}
 ADDRESS_HEADERS = {"propertyaddress", "address"}
 SOURCE_HEADERS = {"sourcetypegeneral"}
 SOURCE_NEW_NAME = "Source 2.0"
@@ -141,7 +142,8 @@ def build_output(df, loan_col, found, log=print):
         out["Stage"] = STAGE_NO_BROKER
     else:
         out["Stage"] = [
-            STAGE_NO_BROKER if is_blank(v) else STAGE_BROKER for v in df[broker_col]
+            STAGE_NO_BROKER if is_blank(v) or str(v).strip().lower() in NO_BROKER_VALUES
+            else STAGE_BROKER for v in df[broker_col]
         ]
 
     # Deal Name + Program Type
