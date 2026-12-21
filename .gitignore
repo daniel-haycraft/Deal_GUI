@@ -5,3 +5,17 @@ loan_matcher_error.log
 dist/
 build/
 *.spec
+
+# Google service account key. Never commit this.
+service_account.json
+*service_account*.json
+
+# Loan Importer output (holds borrower and broker details)
+*_import_preview.xlsx
+*_import_results.xlsx
+*_matched.xlsx
+*_matched.csv
+*_hubspot_ready.csv
+
+desktop_tools_error.log
+.venv/

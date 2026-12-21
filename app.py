@@ -16,11 +16,24 @@ Adding an automation: put a new .py file in the automations folder with
 
 It shows up in the dropdown the next time the app opens. Nothing here changes.
 
+Two optional extras:
+
+    def process_files(paths, token, log):
+        an automation that needs several files at once gets every dropped
+        file in one call instead of one call per file.
+
+    stats["confirm"] = {"label": ..., "question": ..., "action": callable}
+        the app shows a button with that label and only calls action(log)
+        after the user clicks it and answers yes. This is how the Loan
+        Importer previews first and writes second.
+
 Token: lives in a .env file next to this script as HUBSPOT_TOKEN=xxxx
 (the app asks for it on first run and creates the file for you).
 
 Run without the window:
     python app.py "Contact Matcher" path\\to\\file.xlsx
+    python app.py "Loan Importer" loans.xlsx borrowers.xlsx brokers.xlsx          (preview only)
+    python app.py "Loan Importer" loans.xlsx borrowers.xlsx brokers.xlsx --run    (preview, then write)
 """
 
 import importlib
@@ -80,6 +93,7 @@ def run_gui():
             self.busy = False
             self.last_folder = None
             self.tool = None
+            self.pending = None
 
             picker = ctk.CTkFrame(self, fg_color="transparent")
             picker.pack(fill="x", padx=20, pady=(20, 0))
@@ -110,6 +124,9 @@ def run_gui():
                 buttons, text="Open output folder", command=self.open_folder, state="disabled"
             )
             self.open_btn.pack(side="left")
+            self.confirm_btn = ctk.CTkButton(
+                buttons, text="", command=self.confirm, fg_color="#b3541e", hover_color="#8f4318"
+            )
             ctk.CTkButton(
                 buttons, text="Change token", command=self.change_token,
                 fg_color="transparent", border_width=1,
@@ -127,7 +144,8 @@ def run_gui():
                 self.log(problem)
             if tools:
                 self.pick(self.picker.get())
-                self.log("Ready. HubSpot is only read, never written to.")
+                self.log("Ready. The matchers only read HubSpot. The Loan Importer writes, "
+                         "and only after you click Run import.")
             else:
                 self.drop_label.configure(text="No automations found")
                 self.log("Nothing to run. Check the automations folder.")
@@ -146,6 +164,7 @@ def run_gui():
 
         def pick(self, name):
             self.tool = tools.get(name)
+            self.clear_pending()
             self.drop_label.configure(text=self.hint())
 
         def ask_token(self):
@@ -187,6 +206,7 @@ def run_gui():
             if not token:
                 self.log("No token, nothing was processed.")
                 return
+            self.clear_pending()
             self.busy = True
             self.picker.configure(state="disabled")
             self.drop_label.configure(text="Working on it...")
@@ -194,17 +214,57 @@ def run_gui():
             threading.Thread(target=self.work, args=(self.tool, paths, token), daemon=True).start()
 
         def work(self, tool, paths, token):
-            for path in paths:
+            # An automation with process_files gets every dropped file in one call
+            together = hasattr(tool, "process_files")
+            for batch in ([paths] if together else [[p] for p in paths]):
                 try:
-                    out_path, _ = tool.process_file(path, token, self.log)
+                    if together:
+                        out_path, stats = tool.process_files(batch, token, self.log)
+                    else:
+                        out_path, stats = tool.process_file(batch[0], token, self.log)
                     self.last_folder = str(Path(out_path).parent)
                     self.after(0, lambda: self.open_btn.configure(state="normal"))
+                    if isinstance(stats, dict) and stats.get("confirm"):
+                        self.after(0, lambda c=stats["confirm"]: self.offer(c))
                 except TokenError as err:
                     self.log(f"Token problem: {err} Hit Change token and try again.")
                     break
                 except Exception as err:
-                    self.log(f"Could not process {Path(path).name}: {err}")
+                    self.log(f"Could not process {', '.join(Path(p).name for p in batch)}: {err}")
                 self.log("")
+            self.after(0, self.finish)
+
+        # ---- confirm step (only automations that ask for it) ----------------
+        def offer(self, confirm):
+            self.pending = confirm
+            self.confirm_btn.configure(text=confirm["label"])
+            self.confirm_btn.pack(side="left", padx=(12, 0))
+
+        def clear_pending(self):
+            self.pending = None
+            self.confirm_btn.pack_forget()
+
+        def confirm(self):
+            if self.busy or not self.pending:
+                return
+            if not messagebox.askyesno(APP_TITLE, self.pending["question"]):
+                return
+            action = self.pending["action"]
+            self.clear_pending()
+            self.busy = True
+            self.picker.configure(state="disabled")
+            self.drop_label.configure(text="Working on it...")
+            threading.Thread(target=self.run_pending, args=(action,), daemon=True).start()
+
+        def run_pending(self, action):
+            try:
+                out_path, _ = action(self.log)
+                self.last_folder = str(Path(out_path).parent)
+            except TokenError as err:
+                self.log(f"Token problem: {err} Hit Change token and try again.")
+            except Exception as err:
+                self.log(f"Stopped: {err}")
+            self.log("")
             self.after(0, self.finish)
 
         def finish(self):
@@ -226,13 +286,19 @@ if __name__ == "__main__":
     # Optional: python app.py "Loan Matcher" path\to\file.xlsx runs without the window
     if len(sys.argv) > 1:
         cli_tools, _ = load_automations()
-        tool = cli_tools.get(sys.argv[1])
-        if tool is None or len(sys.argv) < 3:
+        args = [a for a in sys.argv[1:] if a != "--run"]
+        tool = cli_tools.get(args[0])
+        if tool is None or len(args) < 2:
             sys.exit(f'Usage: python app.py "<automation>" <file> ...  Automations: {", ".join(cli_tools)}')
         cli_token = load_token()
         if not cli_token:
             sys.exit("No HUBSPOT_TOKEN found in .env")
-        for arg in sys.argv[2:]:
-            tool.process_file(arg, cli_token)
+        if hasattr(tool, "process_files"):
+            _, cli_stats = tool.process_files(args[1:], cli_token)
+            if "--run" in sys.argv and cli_stats.get("confirm"):
+                cli_stats["confirm"]["action"](print)
+        else:
+            for arg in args[1:]:
+                tool.process_file(arg, cli_token)
     else:
         run_gui()
