@@ -18,6 +18,8 @@ HubSpot API, so nothing has to be imported by hand:
        main borrower on the closed loan file -> Primary Borrower
        rows in the borrower file             -> Borrower
        rows in the broker file               -> Broker
+     The closed loan file decides who the Primary Borrower is. If the deal
+     already has a different one, that contact stays on the deal as Borrower.
 
 It never writes on the drop. The drop builds a preview file next to the closed
 loan file and shows the totals. HubSpot is only written to after Run import.
@@ -83,7 +85,10 @@ CONTACT_TYPE = "contact_type_2_0"
 LEAD_SOURCE = "sales_lead_source_2_0"
 CUSTOMER_TYPE = "customer_type"
 BROKERS_CLIENT = "Broker's Client"       # matched loosely, so either apostrophe style works
-CONTACT_READ = ["firstname", "lastname", CONTACT_TYPE, LEAD_SOURCE, CUSTOMER_TYPE]
+BROKER_EMAIL = "broker_email_address"    # HubSpot requires this on a Broker's Client
+BROKER_STATUS = "broker_approval_status" # HubSpot requires this on a Broker
+BROKER_STATUS_IF_BLANK = "Pending"       # shows as "Form Pending". A status already there is never changed
+CONTACT_READ = ["firstname", "lastname", CONTACT_TYPE, LEAD_SOURCE, CUSTOMER_TYPE, BROKER_EMAIL, BROKER_STATUS]
 
 # Google Sheet log
 TAB_CREATED = "Created Contacts"
@@ -644,7 +649,7 @@ def build_plan(files, token, log):
         primary_on_deal = {c for c, types in on_deal.items() if any(t[2] == LABEL_PRIMARY for t in types)}
         brokers_on_deal = {c for c, types in on_deal.items() if any(t[2] == LABEL_BROKER for t in types)}
         loan["on_deal"] = on_deal
-        loan["brokered"] = has_cl_broker or bool(file_brokers) or bool(brokers_on_deal)
+        loan["brokered"] = has_cl_broker or bool(file_brokers)
 
         primary = {
             "first": clean_text(cell(row, primary_cols["first"])),
@@ -654,11 +659,17 @@ def build_plan(files, token, log):
             "email": good_email(cell(row, primary_cols["email"])),
         }
         wanted = []      # (email, label) in the order they should be applied
+        primary_name = squash(primary["first"] + primary["last"])
+        if not primary["email"] and primary_name:
+            twin = next((p for p in co_borrowers
+                         if p["email"] and squash(p["first"] + p["last"]) == primary_name), None)
+            if twin:     # same person, listed in the borrower file with an email
+                primary["email"] = twin["email"]
+                primary["phone"] = primary["phone"] or twin["phone"]
         if any(primary.values()):
             email = add_person(plan, loan, LABEL_PRIMARY, primary, loan["owner_id"], loan["owner_name"])
             if email:
                 wanted.append((email, LABEL_PRIMARY))
-        primary_name = squash(primary["first"] + primary["last"])
         for person in co_borrowers:
             if person["email"] and person["email"] == primary["email"]:
                 plan.people[person["email"]]["source_ids"].setdefault(BORROWER_ID_PROPERTY, person["source_id"])
@@ -699,10 +710,10 @@ def build_plan(files, token, log):
             person = plan.people[email]
             cid, name = person["contact_id"], f"{person['first']} {person['last']}".strip()
             if label == LABEL_PRIMARY and limits["primary_on_deal"] and cid not in limits["primary_on_deal"]:
-                plan.flag(loan_no, "Deal already has a different Primary Borrower",
-                          f"Kept contact {', '.join(sorted(limits['primary_on_deal']))} as Primary Borrower "
-                          "and added this one as Borrower", name, email, loan["deal_id"])
-                label = LABEL_BORROWER
+                loan["demote"] = sorted(limits["primary_on_deal"])
+                plan.flag(loan_no, "Primary Borrower replaced with the one on the closed loan file",
+                          f"Contact {', '.join(loan['demote'])} was Primary Borrower and stays on the deal "
+                          "as Borrower", name, email, loan["deal_id"])
             if label == LABEL_BROKER and cid not in limits["brokers_on_deal"]:
                 if broker_count >= MAX_BROKERS:
                     plan.flag(loan_no, f"Deal already has {MAX_BROKERS} brokers, this one was not added",
@@ -712,6 +723,11 @@ def build_plan(files, token, log):
             loan["links"].append((email, label))
             if loan["brokered"] and label != LABEL_BROKER:
                 person["brokered_borrower"] = True
+        loan_brokers = [email for email, label in loan["links"] if label == LABEL_BROKER]
+        if loan_brokers:
+            for email, label in loan["links"]:
+                if label != LABEL_BROKER:
+                    plan.people[email].setdefault("broker_email", loan_brokers[0])
 
         props = deal_properties(loan["row"], deal_cols, loan_no, hub, plan)
         props.update({
@@ -748,11 +764,23 @@ def build_plan(files, token, log):
             plan.flag(person["first_loan"], "Same email is a broker on one loan and a borrower on another",
                       "Contact Type set to Broker", f"{person['first']} {person['last']}".strip(), person["email"])
         rules = {}
+        current = person["current"]
         if person["is_broker"]:
             rules[CONTACT_TYPE] = option(CONTACT_TYPE, "Broker")
+            if not current.get(BROKER_STATUS):       # a status already on the broker is left alone
+                rules[BROKER_STATUS] = option(BROKER_STATUS, BROKER_STATUS_IF_BLANK)
         elif person["brokered_borrower"]:
             rules[CONTACT_TYPE] = option(CONTACT_TYPE, BROKERS_CLIENT)
             rules[LEAD_SOURCE] = option(LEAD_SOURCE, BROKERS_CLIENT)
+            if not current.get(BROKER_EMAIL):
+                if person.get("broker_email"):
+                    rules[BROKER_EMAIL] = person["broker_email"]
+                elif (current.get(CONTACT_TYPE) or "") != rules[CONTACT_TYPE]:
+                    # HubSpot will not save Broker's Client without the broker's email
+                    rules.pop(CONTACT_TYPE)
+                    plan.flag(person["first_loan"], "No broker email for this loan, Contact Type left as is",
+                              "The deal has a broker in HubSpot but none in the files",
+                              f"{person['first']} {person['last']}".strip(), person["email"])
         rules = {k: v for k, v in rules.items() if v}
         if person["contact_id"]:
             person["update_props"] = {
@@ -932,7 +960,7 @@ def run_import(plan, token, cl_path, log=print):
                 try:
                     deal_id, dropped, why = hs.write_record(token, "deals", loan["props"], associations=inline)
                 except hs.HubSpotError as err:
-                    if err.status != 400 or not inline:
+                    if err.status != 400 or not inline or hs.missing_required(err):
                         raise
                     # HubSpot would not take the contacts in the same call: create, then attach
                     deal_id, dropped, why = hs.write_record(token, "deals", loan["props"])
@@ -945,6 +973,15 @@ def run_import(plan, token, cl_path, log=print):
                 done["created"] += 1
             else:
                 deal_id = loan["deal_id"]
+                for old in loan.get("demote", []):
+                    # free up Primary Borrower (HubSpot allows one per deal) before the new one is set
+                    stays = [t for t in loan["on_deal"].get(old, [])
+                             if t[0] == "USER_DEFINED" and t[2] and t[2] != LABEL_PRIMARY]
+                    borrower = plan.hub["labels"][LABEL_BORROWER]
+                    if not any(t[2] == LABEL_BORROWER for t in stays):
+                        stays.append((borrower[0], borrower[1], LABEL_BORROWER))
+                    hs.set_association(token, "deals", deal_id, "contacts", old, [(c, t) for c, t, _ in stays])
+                    loan["on_deal"][old] = stays
                 for cid, labels in links.items():
                     keep = [(c, t) for c, t, label in loan["on_deal"].get(cid, [])
                             if c == "USER_DEFINED" and label]
